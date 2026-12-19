@@ -1,0 +1,73 @@
+# AIScale.pro — HCCS v1.0 Zero-Egress Local LLM Starter Stack
+# Reference implementation of the Hybrid-Cloud Compliance Stack (HCCS)
+# Docs: https://aiscale.pro/framework/hccs
+#
+# Key security property:
+#   `internal_no_egress` uses `internal: true` so the local LLM runtime (Ollama)
+#   and vector database (pgvector) have ZERO outbound internet egress.
+
+services:
+  ollama:
+    image: ollama/ollama:0.5.7
+    container_name: hccs-ollama
+    restart: unless-stopped
+    environment:
+      - OLLAMA_HOST=0.0.0.0:11434
+      - OLLAMA_KEEP_ALIVE=30m
+    volumes:
+      - ollama_models:/root/.ollama
+    networks:
+      - internal_no_egress
+    # Uncomment for NVIDIA GPU passthrough:
+    # deploy:
+    #   resources:
+    #     reservations:
+    #       devices:
+    #         - driver: nvidia
+    #           count: all
+    #           capabilities: [gpu]
+
+  postgres_rag:
+    image: pgvector/pgvector:pg16
+    container_name: hccs-pgvector
+    restart: unless-stopped
+    environment:
+      - POSTGRES_DB=hccs_compliance
+      - POSTGRES_USER=hccs
+      - POSTGRES_PASSWORD=${HCCS_DB_PASSWORD:-change-me-in-production}
+    volumes:
+      - pgvector_data:/var/lib/postgresql/data
+    networks:
+      - internal_no_egress
+
+  n8n:
+    image: n8nio/n8n:latest
+    container_name: hccs-n8n
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:5678:5678"
+    environment:
+      - N8N_DIAGNOSTICS_ENABLED=false
+      - N8N_TELEMETRY_ENABLED=false
+      - N8N_PERSONALIZATION_ENABLED=false
+      - OLLAMA_BASE_URL=http://ollama:11434
+    volumes:
+      - n8n_data:/home/node/.n8n
+    networks:
+      - internal_no_egress
+      - edge_controlled
+    depends_on:
+      - ollama
+      - postgres_rag
+
+volumes:
+  ollama_models:
+  pgvector_data:
+  n8n_data:
+
+networks:
+  internal_no_egress:
+    driver: bridge
+    internal: true
+  edge_controlled:
+    driver: bridge

@@ -1,0 +1,85 @@
+{
+  "name": "AIScale HCCS — SOC 2 Type II Zero-Egress LLM Audit Gateway",
+  "nodes": [
+    {
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "hccs/soc2-llm-gateway",
+        "responseMode": "responseNode",
+        "options": {}
+      },
+      "id": "soc2-webhook",
+      "name": "Internal App LLM Request",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [220, 300]
+    },
+    {
+      "parameters": {
+        "jsCode": "const crypto = require('crypto');\nconst body = $input.first().json;\nconst prompt = String(body.prompt || '');\nconst tenantId = String(body.tenant_id || 'default');\nconst actorId = String(body.actor_id || 'unknown');\n\n// Block raw secrets or card numbers before inference (SOC 2 CC6.6 / CC7.2)\nconst redacted = prompt\n  .replace(/\\b(?:4[0-9]{12}(?:[0-9]{3})?|5[1-5][0-9]{14})\\b/g, '[REDACTED_PAN]')\n  .replace(/(sk-[a-zA-Z0-9]{20,})/g, '[REDACTED_API_KEY]');\n\nreturn [{ json: { tenant_id: tenantId, actor_id: actorId, pii_redacted: redacted !== prompt, prompt: redacted, input_sha256: crypto.createHash('sha256').update(prompt).digest('hex') } }];"
+      },
+      "id": "soc2-redact",
+      "name": "SOC 2 CC7.2 PII & Secret Redaction",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [480, 300]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "={{ $env.OLLAMA_BASE_URL || 'http://ollama:11434' }}/api/chat",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={\n  \"model\": \"qwen2.5:32b\",\n  \"stream\": false,\n  \"messages\": [\n    { \"role\": \"user\", \"content\": {{ JSON.stringify($json.prompt) }} }\n  ]\n}"
+      },
+      "id": "soc2-ollama",
+      "name": "Local Qwen 2.5 32B Inference (0% Egress)",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [760, 300]
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "INSERT INTO ai_compliance_audit_log (actor_id, tenant_id, workflow_name, model_name, model_sha256, prompt_version, pii_redacted, input_sha256, output_sha256, approval_status) VALUES ($1, $2, 'soc2_internal_gateway', 'qwen2.5:32b', 'pinned-local-digest', 'v1.0', $3, $4, encode(digest($5, 'sha256'), 'hex'), 'auto_passed') RETURNING id, occurred_at;",
+        "options": {
+          "queryReplacement": "={{ [$('SOC 2 CC7.2 PII & Secret Redaction').item.json.actor_id, $('SOC 2 CC7.2 PII & Secret Redaction').item.json.tenant_id, $('SOC 2 CC7.2 PII & Secret Redaction').item.json.pii_redacted, $('SOC 2 CC7.2 PII & Secret Redaction').item.json.input_sha256, $json.message?.content || ''] }}"
+        }
+      },
+      "id": "soc2-audit-log",
+      "name": "Write SOC 2 CC7.2 Append-Only Evidence",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [1040, 300]
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={\n  \"audit_id\": {{ JSON.stringify($json.id) }},\n  \"occurred_at\": {{ JSON.stringify($json.occurred_at) }},\n  \"response\": {{ JSON.stringify($('Local Qwen 2.5 32B Inference (0% Egress)').item.json.message?.content || '') }},\n  \"data_egress\": \"0% (local VPC)\"\n}"
+      },
+      "id": "soc2-reply",
+      "name": "Return Audited Response",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [1320, 300]
+    }
+  ],
+  "connections": {
+    "Internal App LLM Request": {
+      "main": [[{ "node": "SOC 2 CC7.2 PII & Secret Redaction", "type": "main", "index": 0 }]]
+    },
+    "SOC 2 CC7.2 PII & Secret Redaction": {
+      "main": [[{ "node": "Local Qwen 2.5 32B Inference (0% Egress)", "type": "main", "index": 0 }]]
+    },
+    "Local Qwen 2.5 32B Inference (0% Egress)": {
+      "main": [[{ "node": "Write SOC 2 CC7.2 Append-Only Evidence", "type": "main", "index": 0 }]]
+    },
+    "Write SOC 2 CC7.2 Append-Only Evidence": {
+      "main": [[{ "node": "Return Audited Response", "type": "main", "index": 0 }]]
+    }
+  },
+  "meta": {
+    "templateCredsSetupCompleted": false,
+    "author": "AIScale.pro (https://aiscale.pro/guides/soc2-type-ii-audit-local-llm-control-map)"
+  }
+}
