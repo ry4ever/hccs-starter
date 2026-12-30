@@ -1,0 +1,104 @@
+name: HCCS Runtime Verification
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  verify-stack:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Validate docker-compose.yml syntax
+        run: |
+          mkdir -p ./models
+          docker compose config --quiet
+
+      - name: Validate workflow and manifest JSON
+        run: |
+          python3 -c "import json, glob; [json.load(open(f)) for f in glob.glob('workflows/*.json') + ['server.json']]; print('JSON OK')"
+
+      - name: Verify real internal:true network egress blocking and :ro mount
+        run: |
+          mkdir -p ./models
+          export HCCS_JWT_SECRET="ci-test-jwt-secret-32-bytes-minimum!!"
+          export HCCS_EXPECTED_MODEL_DIGEST="sha256:$(python3 -c 'print("a"*64)')"
+          docker compose up -d --build
+          sleep 5
+
+          echo "=== 1. Test :ro mount on hccs-ollama ==="
+          if docker exec hccs-ollama sh -c "touch /root/.ollama/write-test" 2>&1; then
+            echo "FAIL: /root/.ollama was writable!"
+            exit 1
+          else
+            echo "PASS: /root/.ollama is read-only"
+          fi
+
+          echo "=== 2. Test zero outbound egress on internal_no_egress containers ==="
+          # Verify Docker network itself has Internal: true
+          test "$(docker network inspect hccs-starter_internal_no_egress --format '{{.Internal}}')" = "true"
+          echo "PASS: Docker network hccs-starter_internal_no_egress has Internal=true"
+
+          # Verify hccs-gateway (has python3) actually fails with network unreachable / timeout
+          docker exec hccs-gateway python3 -c '
+          import urllib.request, sys
+          try:
+              urllib.request.urlopen("https://1.1.1.1", timeout=3)
+              print("FAIL: hccs-gateway reached 1.1.1.1")
+              sys.exit(1)
+          except Exception as e:
+              print("PASS: hccs-gateway blocked outbound egress:", type(e).__name__, e)
+          '
+
+          # Verify hccs-n8n (has node) actually fails outbound fetch
+          docker exec hccs-n8n node -e '
+          fetch("https://1.1.1.1", { signal: AbortSignal.timeout(3000) })
+            .then(() => { console.error("FAIL: hccs-n8n reached 1.1.1.1"); process.exit(1); })
+            .catch((e) => { console.log("PASS: hccs-n8n blocked outbound egress:", e.cause?.code || e.message); });
+          '
+
+          # Verify hccs-pgvector (has bash /dev/tcp) fails TCP connect to 1.1.1.1:443
+          if docker exec hccs-pgvector bash -c 'timeout 3 bash -c "</dev/tcp/1.1.1.1/443"' 2>&1; then
+            echo "FAIL: hccs-pgvector reached 1.1.1.1:443"
+            exit 1
+          else
+            echo "PASS: hccs-pgvector blocked outbound TCP to 1.1.1.1:443"
+          fi
+
+          # Verify hccs-ollama is attached ONLY to internal_no_egress
+          docker inspect hccs-ollama --format '{{range $k,$v := .NetworkSettings.Networks}}{{$k}} {{end}}' | grep -qx "hccs-starter_internal_no_egress "
+          echo "PASS: hccs-ollama attached exclusively to internal_no_egress"
+
+          echo "=== 3. Verify host loopback port reachability on internal:true ==="
+          curl -sf http://127.0.0.1:8000/health && echo ""
+          docker compose down -v
+
+      - name: Run full end-to-end pytest suite (gateway + Postgres RLS/triggers + mock Ollama)
+        run: |
+          python3 -m pip install --quiet pytest httpx pyjwt "psycopg[binary]"
+          export HCCS_JWT_SECRET="ci-test-jwt-secret-32-bytes-minimum!!"
+          export HCCS_EXPECTED_MODEL_DIGEST="sha256:$(python3 -c 'print("a"*64)')"
+
+          cat > docker-compose.ci.yml <<'EOF'
+          services:
+            ollama:
+              image: python:3.12-slim
+              command: ["python3", "/mock_ollama.py"]
+              volumes:
+                - ./tests/mock_ollama.py:/mock_ollama.py:ro
+              environment:
+                - HCCS_EXPECTED_MODEL_DIGEST=${HCCS_EXPECTED_MODEL_DIGEST}
+            postgres_rag:
+              ports:
+                - "127.0.0.1:5432:5432"
+          EOF
+
+          docker compose -f docker-compose.yml -f docker-compose.ci.yml up -d --build ollama postgres_rag compliance_gateway
+          for i in $(seq 1 30); do
+            if curl -sf http://127.0.0.1:8000/health >/dev/null; then break; fi
+            sleep 1
+          done
+          pytest -v tests/test_hccs_stack.py
+          docker compose -f docker-compose.yml -f docker-compose.ci.yml down -v
