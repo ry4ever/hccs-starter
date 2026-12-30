@@ -2,7 +2,7 @@
 
 Zero-egress local LLM reference stack mapped to **DOT 49 CFR Part 40**, **SOC 2 Type II**, **HIPAA**, **GLBA**, **GDPR**, and **Singapore PDPA** technical controls.
 
-Maintained by **[AIScale.pro](https://aiscale.pro)** — [HCCS v1.0 Full Specification & Threat Model](https://aiscale.pro/framework/hccs) · [Machine-Readable HCCS Spec JSON](https://aiscale.pro/api/v1/hccs-spec) · [2026 Hardware Sizing & Evaluation Matrix](https://aiscale.pro/benchmarks) · [TCO & Risk Calculators](https://aiscale.pro/tools).
+Maintained by **[AIScale.pro](https://aiscale.pro)** — [HCCS v1.0 Full Specification & Threat Model](https://aiscale.pro/framework/hccs) · [Machine-Readable HCCS Spec JSON](https://aiscale.pro/api/v1/hccs-spec) · [2026 Hardware Sizing & Evaluation Matrix](https://aiscale.pro/benchmarks) · [GPU Sizing & Risk Calculators](https://aiscale.pro/tools).
 
 > **Testing status:** Gateway unit/contract tests (`tests/test_gateway_unit.py`) run without Docker. Full Docker `internal: true` egress, `:ro` model mount, Ollama staging, and live PostgreSQL 16 trigger/RLS/FK tests live in `tests/test_hccs_stack.py` and `.github/workflows/ci.yml` (check the Actions tab for live CI status before treating container/DB behaviors as verified on your host).
 
@@ -44,7 +44,8 @@ Host Loopback (127.0.0.1:8000 / 127.0.0.1:5678)
 
 ## Honest Scope & Compliance Boundaries
 
-- **PII Redaction Coverage:** The built-in regex filter in `gateway/compliance_gateway.py` catches 7 structured patterns (SSN, Visa/Mastercard PAN, `sk-` API keys, email, US phone, numeric `MM/DD/YYYY` DOB, IPv4) across both `system_prompt` and `prompt`. **Regex alone does not catch free-text person names or street addresses** required for HIPAA Safe Harbor de-identification (45 CFR §164.514(b)); pair with Microsoft Presidio NER in clinical production deployments.
+- **PII Redaction Coverage:** The built-in regex filter in `gateway/compliance_gateway.py` catches **common formats** of 7 structured patterns (SSN, unspaced Visa/Mastercard PAN, `sk-` API keys, email, US phone, `MM/DD/YYYY` DOB, IPv4) across both `system_prompt` and `prompt`. A **spaced card number**, a **`YYYY-MM-DD` birth date**, **free-text person names**, and **street addresses** pass through—pair with Microsoft Presidio NER and stricter normalization for HIPAA Safe Harbor de-identification (45 CFR §164.514(b)).
+- **Digest Pinning Default:** The gateway always logs the loaded Ollama model digest from `/api/tags`, but strict `409` mismatch enforcement is **optional and off by default** (only active when `HCCS_EXPECTED_MODEL_DIGEST` is set).
 - **Hash-Only Logs vs. Record Retention:** `ai_compliance_audit_log` stores cryptographic hashes and metadata for tamper-evident traceability (SOC 2 CC7.2 / HIPAA 45 CFR §164.312(b)). **Hash-only logs do not satisfy DOT 49 CFR §40.333 record-retention mandates**, which require retaining the actual signed SAP and testing records for 5 years in secure, access-controlled archival storage.
 - **GDPR Pseudonymization Note:** Even without raw prompts, cryptographic hashes of personal data combined with `actor_id` remain pseudonymous personal data under GDPR and require a documented retention schedule.
 - **Reference Implementation, Not an Attestation:** Running this repository does not by itself confer SOC 2, HIPAA, or DOT compliance; an independent auditor must evaluate your full organizational controls, key management, host hardening, and access reviews.
@@ -85,17 +86,17 @@ docker compose up -d --build
 
 From [aiscale.pro/benchmarks](https://aiscale.pro/benchmarks) ([JSON API](https://aiscale.pro/api/v1/benchmarks?format=json) · [CSV](https://aiscale.pro/api/v1/benchmarks?format=csv), CC-BY-4.0):
 
-| Model (Open Weights) | Quantization | Est. Weights | Min VRAM | GPU Tier | Est. Monthly GPU |
+| Model (Open Weights) | Quantization | Est. Weights | Min VRAM | Context | GPU Tier |
 | --- | --- | --- | --- | --- | --- |
-| **Llama 3.3 70B Instruct** | Q4_K_M / AWQ (4-bit) | ~42 GB | 48 GB | 1x L40S 48 GB / 2x 4090 *(FP8 requires 80 GB+)* | ~$680/mo |
-| **Qwen 2.5 72B Instruct** | Q4_K_M / AWQ (4-bit) | ~44 GB | 48 GB | 1x L40S 48 GB / A100 80 GB *(FP8 requires 80 GB+)* | ~$680/mo |
-| **Qwen 2.5 32B Instruct** | Q4_K_M (4-bit) | ~19 GB | 24 GB | 1x RTX 4090 / L4 (24 GB) | ~$320/mo |
-| **DeepSeek-R1-Distill-Qwen-32B** | Q4_K_M (4-bit) | ~19 GB | 24 GB | 1x RTX 4090 / L4 (24 GB) | ~$320/mo |
-| **Mistral Small 24B (2501)** | Q4_K_M (4-bit) | ~14 GB | 16 GB | 1x L4 (24 GB) / RTX 4080 (16 GB) | ~$240/mo |
-| **Llama 3.1 8B Instruct** | Q8_0 (8-bit) | ~8.5 GB | 12 GB | 1x RTX 4060 Ti (16 GB) / Mac Studio | ~$110/mo |
-| **Mistral 7B Instruct v0.3** | Q8_0 (8-bit) | ~7.7 GB | 10 GB | 1x RTX 4060 Ti (16 GB) / Mac Studio | ~$110/mo |
+| **Llama 3.3 70B Instruct** | Q4_K_M / AWQ (4-bit) | ~42 GB | 48 GB | 128K | 1x L40S 48 GB / 2x 4090 *(FP8 requires 80 GB+)* |
+| **Qwen 2.5 72B Instruct** | Q4_K_M / AWQ (4-bit) | ~44 GB | 48 GB | 32K base (128K w/ YaRN) | 1x L40S 48 GB / A100 80 GB *(FP8 requires 80 GB+)* |
+| **Qwen 2.5 32B Instruct** | Q4_K_M (4-bit) | ~19 GB | 24 GB | 32K base (128K w/ YaRN) | 1x RTX 4090 / L4 (24 GB) |
+| **DeepSeek-R1-Distill-Qwen-32B** | Q4_K_M (4-bit) | ~19 GB | 24 GB | 32K base (128K w/ YaRN) | 1x RTX 4090 / L4 (24 GB) |
+| **Mistral Small 24B (2501)** | Q4_K_M (4-bit) | ~14 GB | 16 GB | 32K | 1x L4 (24 GB) / RTX 4080 (16 GB) |
+| **Llama 3.1 8B Instruct** | Q8_0 (8-bit) | ~8.5 GB | 12 GB | 128K | 1x RTX 4060 Ti (16 GB) / Mac Studio |
+| **Mistral 7B Instruct v0.3** | Q8_0 (8-bit) | ~7.7 GB | 10 GB | 32K | 1x RTX 4060 Ti (16 GB) / Mac Studio |
 
-*Task-specific extraction accuracy depends on your document format and prompt schema—run deterministic evals on your own de-identified golden dataset before locking production weights.*
+*Unattributed cloud GPU prices and generic accuracy percentages are omitted—price against your own hardware or IaaS provider quotes and run deterministic evals on your own de-identified golden dataset before production.*
 
 ## Connect Your AI Agent via AIScale Public MCP Server
 
