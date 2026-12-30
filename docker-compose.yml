@@ -2,9 +2,13 @@
 # Reference implementation of the Hybrid-Cloud Compliance Stack (HCCS)
 # Docs: https://aiscale.pro/framework/hccs
 #
-# Key security property:
-#   `internal_no_egress` uses `internal: true` so the local LLM runtime (Ollama)
-#   and vector database (pgvector) have ZERO outbound internet egress.
+# Key security properties:
+#   1. ALL services (ollama, postgres_rag, compliance_gateway, n8n) sit exclusively
+#      on `internal_no_egress` (`internal: true`), blocking outbound internet egress
+#      from every container that handles prompts, transcripts, or embeddings.
+#   2. `./models` is pre-staged on the host and mounted read-only (`:ro`) into Ollama.
+#   3. `compliance_gateway` connects to PostgreSQL as the least-privilege `hccs_app`
+#      role (INSERT/SELECT only on append-only audit tables — cannot DROP/ALTER/TRUNCATE).
 
 services:
   ollama:
@@ -15,7 +19,8 @@ services:
       - OLLAMA_HOST=0.0.0.0:11434
       - OLLAMA_KEEP_ALIVE=30m
     volumes:
-      - ollama_models:/root/.ollama
+      # Pre-stage models on host first (see README Quick Start), then mount read-only:
+      - ./models:/root/.ollama:ro
     networks:
       - internal_no_egress
     # Uncomment for NVIDIA GPU passthrough:
@@ -32,16 +37,48 @@ services:
     container_name: hccs-pgvector
     restart: unless-stopped
     environment:
+      # Admin role owns the schema and triggers; app services use least-privilege hccs_app
       - POSTGRES_DB=hccs_compliance
-      - POSTGRES_USER=hccs
-      - POSTGRES_PASSWORD=${HCCS_DB_PASSWORD:-change-me-in-production}
+      - POSTGRES_USER=hccs_admin
+      - POSTGRES_PASSWORD=${HCCS_ADMIN_DB_PASSWORD:-change-me-admin-in-production}
     volumes:
       - pgvector_data:/var/lib/postgresql/data
+      - ./audit_schema.sql:/docker-entrypoint-initdb.d/01_audit_schema.sql:ro
     networks:
       - internal_no_egress
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U hccs_admin -d hccs_compliance"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  compliance_gateway:
+    build:
+      context: ./gateway
+      dockerfile: Dockerfile
+    container_name: hccs-gateway
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:8000:8000"
+    environment:
+      - OLLAMA_BASE_URL=http://ollama:11434
+      - HCCS_MODEL=${HCCS_MODEL:-qwen2.5:32b}
+      # Set to the exact sha256 digest returned by Ollama /api/tags to enforce weight pinning:
+      - HCCS_EXPECTED_MODEL_DIGEST=${HCCS_EXPECTED_MODEL_DIGEST:-}
+      - HCCS_DB_DSN=postgresql://hccs_app:${HCCS_APP_DB_PASSWORD:-change-me-app-in-production}@postgres_rag:5432/hccs_compliance
+      # Required HS256 JWT secret for Bearer auth (set HCCS_ALLOW_INSECURE_DEV=true only for local testing):
+      - HCCS_JWT_SECRET=${HCCS_JWT_SECRET:-change-me-jwt-secret-in-production}
+      - HCCS_ALLOW_INSECURE_DEV=${HCCS_ALLOW_INSECURE_DEV:-false}
+    networks:
+      - internal_no_egress
+    depends_on:
+      ollama:
+        condition: service_started
+      postgres_rag:
+        condition: service_healthy
 
   n8n:
-    image: n8nio/n8n:latest
+    image: n8nio/n8n:1.75.2
     container_name: hccs-n8n
     restart: unless-stopped
     ports:
@@ -50,18 +87,16 @@ services:
       - N8N_DIAGNOSTICS_ENABLED=false
       - N8N_TELEMETRY_ENABLED=false
       - N8N_PERSONALIZATION_ENABLED=false
-      - OLLAMA_BASE_URL=http://ollama:11434
+      - HCCS_GATEWAY_URL=http://compliance_gateway:8000
     volumes:
       - n8n_data:/home/node/.n8n
     networks:
       - internal_no_egress
-      - edge_controlled
     depends_on:
-      - ollama
+      - compliance_gateway
       - postgres_rag
 
 volumes:
-  ollama_models:
   pgvector_data:
   n8n_data:
 
@@ -69,5 +104,3 @@ networks:
   internal_no_egress:
     driver: bridge
     internal: true
-  edge_controlled:
-    driver: bridge

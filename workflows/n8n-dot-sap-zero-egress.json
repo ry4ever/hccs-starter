@@ -1,5 +1,5 @@
 {
-  "name": "AIScale HCCS — DOT 49 CFR Part 40 Zero-Egress SAP Report Pipeline",
+  "name": "AIScale HCCS — DOT 49 CFR Part 40 Zero-Egress SAP Draft Pipeline",
   "nodes": [
     {
       "parameters": {
@@ -16,67 +16,46 @@
     },
     {
       "parameters": {
-        "jsCode": "const crypto = require('crypto');\nconst input = $input.first().json;\nconst transcript = String(input.transcript || '');\nconst caseId = String(input.case_id || 'case_' + Date.now());\nconst actorId = String(input.clinician_id || 'sap_reviewer');\nconst inputSha256 = crypto.createHash('sha256').update(transcript).digest('hex');\n\n// Deterministic SSN / DL redaction prior to prompt assembly\nconst redacted = transcript\n  .replace(/\\b\\d{3}-\\d{2}-\\d{4}\\b/g, '[REDACTED_SSN]')\n  .replace(/\\b\\d{9}\\b/g, '[REDACTED_ID]');\n\nreturn [{ json: { case_id: caseId, actor_id: actorId, input_sha256: inputSha256, pii_redacted: redacted !== transcript, redacted_transcript: redacted } }];"
-      },
-      "id": "pii-gateway",
-      "name": "Layer 2 — PII Redaction & Hash Gateway",
-      "type": "n8n-nodes-base.code",
-      "typeVersion": 2,
-      "position": [480, 300]
-    },
-    {
-      "parameters": {
         "method": "POST",
-        "url": "={{ $env.OLLAMA_BASE_URL || 'http://ollama:11434' }}/api/chat",
+        "url": "={{ $env.HCCS_GATEWAY_URL || 'http://compliance_gateway:8000' }}/v1/compliant-chat",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "Authorization",
+              "value": "={{ $json.headers?.authorization || $env.HCCS_SERVICE_BEARER_TOKEN || '' }}"
+            }
+          ]
+        },
         "sendBody": true,
         "specifyBody": "json",
-        "jsonBody": "={\n  \"model\": \"llama3.3:70b\",\n  \"stream\": false,\n  \"format\": \"json\",\n  \"messages\": [\n    {\n      \"role\": \"system\",\n      \"content\": \"You are a DOT 49 CFR Part 40 Substance Abuse Professional (SAP) documentation assistant. Extract structured ASI-6 domains, recommended education/treatment plan elements per 49 CFR §40.293, and flag any missing required §40.311 fields. Output valid JSON only. Never finalize clinical signoff.\"\n    },\n    {\n      \"role\": \"user\",\n      \"content\": {{ JSON.stringify($json.redacted_transcript) }}\n    }\n  ]\n}",
+        "jsonBody": "={\n  \"workflow_name\": \"dot_49cfr40_sap_draft\",\n  \"model\": \"llama3.3:70b\",\n  \"prompt_version\": \"v1.1\",\n  \"system_prompt\": \"You are a DOT 49 CFR Part 40 Substance Abuse Professional (SAP) documentation assistant. Extract structured ASI-6 domains, recommended education/treatment plan elements per 49 CFR §40.293, and flag any missing required §40.311 fields. Output valid JSON only matching the requested schema. Never finalize clinical signoff.\",\n  \"prompt\": {{ JSON.stringify(String($json.body?.transcript || $json.transcript || '')) }},\n  \"response_schema\": {\n    \"type\": \"object\",\n    \"required\": [\"asi6_domains\", \"recommended_plan\", \"missing_40_311_fields\", \"requires_sap_signoff\"],\n    \"properties\": {\n      \"asi6_domains\": { \"type\": \"object\" },\n      \"recommended_plan\": { \"type\": \"string\" },\n      \"missing_40_311_fields\": { \"type\": \"array\", \"items\": { \"type\": \"string\" } },\n      \"requires_sap_signoff\": { \"const\": true }\n    }\n  }\n}",
         "options": { "timeout": 120000 }
       },
-      "id": "ollama-local",
-      "name": "Layer 1 — Local Ollama Llama 3.3 (Zero Egress)",
+      "id": "hccs-gateway-call",
+      "name": "Layer 2+1 — Compliance Gateway (JWT + Redaction + Digest Pin + JSON Schema + Postgres Audit)",
       "type": "n8n-nodes-base.httpRequest",
       "typeVersion": 4.2,
-      "position": [760, 300]
-    },
-    {
-      "parameters": {
-        "operation": "executeQuery",
-        "query": "INSERT INTO ai_compliance_audit_log (actor_id, tenant_id, workflow_name, model_name, model_sha256, prompt_version, pii_redacted, input_sha256, output_sha256, approval_status) VALUES ($1, $2, 'dot_49cfr40_sap_draft', 'llama3.3:70b', 'pinned-local-digest', 'v1.0', $3, $4, encode(digest($5, 'sha256'), 'hex'), 'pending') RETURNING id, occurred_at;",
-        "options": {
-          "queryReplacement": "={{ [$('Layer 2 — PII Redaction & Hash Gateway').item.json.actor_id, $('Layer 2 — PII Redaction & Hash Gateway').item.json.case_id, $('Layer 2 — PII Redaction & Hash Gateway').item.json.pii_redacted, $('Layer 2 — PII Redaction & Hash Gateway').item.json.input_sha256, $json.message?.content || ''] }}"
-        }
-      },
-      "id": "postgres-audit",
-      "name": "Layer 3 — Append-Only 49 CFR §40.333 Audit Log",
-      "type": "n8n-nodes-base.postgres",
-      "typeVersion": 2.5,
-      "position": [1040, 300]
+      "position": [560, 300]
     },
     {
       "parameters": {
         "respondWith": "json",
-        "responseBody": "={\n  \"status\": \"pending_sap_clinical_signoff\",\n  \"audit_log_id\": {{ JSON.stringify($json.id) }},\n  \"draft_json\": {{ $('Layer 1 — Local Ollama Llama 3.3 (Zero Egress)').item.json.message?.content || '{}' }},\n  \"framework\": \"AIScale HCCS v1.0 (https://aiscale.pro/framework/hccs)\"\n}"
+        "responseBody": "={\n  \"status\": \"pending_sap_clinical_signoff\",\n  \"approval_status\": {{ JSON.stringify($json.approval_status || 'pending') }},\n  \"audit\": {{ JSON.stringify($json.audit || {}) }},\n  \"draft_json\": {{ JSON.stringify($json.response || {}) }},\n  \"signoff_endpoint\": \"/v1/approvals/\" + ($json.audit?.id || ''),\n  \"framework\": \"AIScale HCCS v1.0 (https://aiscale.pro/framework/hccs)\"\n}"
       },
       "id": "respond-draft",
-      "name": "Layer 4 — Return Draft for Qualified SAP Signoff",
+      "name": "Layer 4 — Return Pending Draft for Qualified SAP Signoff (§40.291)",
       "type": "n8n-nodes-base.respondToWebhook",
       "typeVersion": 1.1,
-      "position": [1320, 300]
+      "position": [920, 300]
     }
   ],
   "connections": {
     "SAP Session Transcript Webhook": {
-      "main": [[{ "node": "Layer 2 — PII Redaction & Hash Gateway", "type": "main", "index": 0 }]]
+      "main": [[{ "node": "Layer 2+1 — Compliance Gateway (JWT + Redaction + Digest Pin + JSON Schema + Postgres Audit)", "type": "main", "index": 0 }]]
     },
-    "Layer 2 — PII Redaction & Hash Gateway": {
-      "main": [[{ "node": "Layer 1 — Local Ollama Llama 3.3 (Zero Egress)", "type": "main", "index": 0 }]]
-    },
-    "Layer 1 — Local Ollama Llama 3.3 (Zero Egress)": {
-      "main": [[{ "node": "Layer 3 — Append-Only 49 CFR §40.333 Audit Log", "type": "main", "index": 0 }]]
-    },
-    "Layer 3 — Append-Only 49 CFR §40.333 Audit Log": {
-      "main": [[{ "node": "Layer 4 — Return Draft for Qualified SAP Signoff", "type": "main", "index": 0 }]]
+    "Layer 2+1 — Compliance Gateway (JWT + Redaction + Digest Pin + JSON Schema + Postgres Audit)": {
+      "main": [[{ "node": "Layer 4 — Return Pending Draft for Qualified SAP Signoff (§40.291)", "type": "main", "index": 0 }]]
     }
   },
   "meta": {
