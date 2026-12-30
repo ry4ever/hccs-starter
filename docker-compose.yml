@@ -2,13 +2,10 @@
 # Reference implementation of the Hybrid-Cloud Compliance Stack (HCCS)
 # Docs: https://aiscale.pro/framework/hccs
 #
-# Key security properties:
-#   1. ALL services (ollama, postgres_rag, compliance_gateway, n8n) sit exclusively
-#      on `internal_no_egress` (`internal: true`), blocking outbound internet egress
-#      from every container that handles prompts, transcripts, or embeddings.
-#   2. `./models` is pre-staged on the host and mounted read-only (`:ro`) into Ollama.
-#   3. `compliance_gateway` connects to PostgreSQL as the least-privilege `hccs_app`
-#      role (INSERT/SELECT only on append-only audit tables — cannot DROP/ALTER/TRUNCATE).
+# Required environment variables (stack refuses to start if unset):
+#   - HCCS_ADMIN_DB_PASSWORD
+#   - HCCS_APP_DB_PASSWORD
+#   - HCCS_JWT_SECRET
 
 services:
   ollama:
@@ -19,7 +16,7 @@ services:
       - OLLAMA_HOST=0.0.0.0:11434
       - OLLAMA_KEEP_ALIVE=30m
     volumes:
-      # Pre-stage models on host first (see README Quick Start), then mount read-only:
+      # Stage models first via an Ollama container mounting ./models:/root/.ollama (see README):
       - ./models:/root/.ollama:ro
     networks:
       - internal_no_egress
@@ -37,12 +34,13 @@ services:
     container_name: hccs-pgvector
     restart: unless-stopped
     environment:
-      # Admin role owns the schema and triggers; app services use least-privilege hccs_app
       - POSTGRES_DB=hccs_compliance
       - POSTGRES_USER=hccs_admin
-      - POSTGRES_PASSWORD=${HCCS_ADMIN_DB_PASSWORD:-change-me-admin-in-production}
+      - POSTGRES_PASSWORD=${HCCS_ADMIN_DB_PASSWORD:?HCCS_ADMIN_DB_PASSWORD must be set}
+      - HCCS_APP_DB_PASSWORD=${HCCS_APP_DB_PASSWORD:?HCCS_APP_DB_PASSWORD must be set}
     volumes:
       - pgvector_data:/var/lib/postgresql/data
+      - ./init-db/00_init_roles.sh:/docker-entrypoint-initdb.d/00_init_roles.sh:ro
       - ./audit_schema.sql:/docker-entrypoint-initdb.d/01_audit_schema.sql:ro
     networks:
       - internal_no_egress
@@ -63,11 +61,13 @@ services:
     environment:
       - OLLAMA_BASE_URL=http://ollama:11434
       - HCCS_MODEL=${HCCS_MODEL:-qwen2.5:32b}
-      # Set to the exact sha256 digest returned by Ollama /api/tags to enforce weight pinning:
       - HCCS_EXPECTED_MODEL_DIGEST=${HCCS_EXPECTED_MODEL_DIGEST:-}
-      - HCCS_DB_DSN=postgresql://hccs_app:${HCCS_APP_DB_PASSWORD:-change-me-app-in-production}@postgres_rag:5432/hccs_compliance
-      # Required HS256 JWT secret for Bearer auth (set HCCS_ALLOW_INSECURE_DEV=true only for local testing):
-      - HCCS_JWT_SECRET=${HCCS_JWT_SECRET:-change-me-jwt-secret-in-production}
+      - HCCS_DB_HOST=postgres_rag
+      - HCCS_DB_PORT=5432
+      - HCCS_DB_NAME=hccs_compliance
+      - HCCS_DB_USER=hccs_app
+      - HCCS_DB_PASSWORD=${HCCS_APP_DB_PASSWORD:?HCCS_APP_DB_PASSWORD must be set}
+      - HCCS_JWT_SECRET=${HCCS_JWT_SECRET:?HCCS_JWT_SECRET must be set}
       - HCCS_ALLOW_INSECURE_DEV=${HCCS_ALLOW_INSECURE_DEV:-false}
     networks:
       - internal_no_egress

@@ -3,17 +3,19 @@ AIScale.pro HCCS v1.0 — Layer 2 Compliance Gateway (Reference Implementation)
 
 Capabilities implemented directly in this file:
   1. Bearer JWT (HS256) authentication binding actor_id, tenant_id, and role.
-  2. Deterministic regex redaction starter (SSN, PAN, API keys, email, US phone,
-     IPv4, numeric DOB patterns). NOTE: Regex alone does NOT cover unstructured
-     free-text names or street addresses required for full HIPAA Safe Harbor
-     18-identifier de-identification; pair with Microsoft Presidio NER in
-     production clinical deployments.
-  3. Real Ollama model SHA-256 digest lookup via `/api/tags` and optional strict
+  2. Deterministic regex redaction starter applied to BOTH `system_prompt` and
+     `prompt` (SSN, PAN, API keys, email, US phone, numeric MM/DD/YYYY DOB,
+     IPv4). NOTE: Regex alone does NOT cover unstructured free-text names or
+     street addresses required for full HIPAA Safe Harbor 18-identifier
+     de-identification; pair with Microsoft Presidio NER in clinical production.
+  3. Canonical SHA-256 input hashing covering BOTH `system_prompt` and `prompt`.
+  4. Real Ollama model SHA-256 digest lookup via `/api/tags` and optional strict
      enforcement against `HCCS_EXPECTED_MODEL_DIGEST`.
-  4. Optional JSON Schema validation of model outputs (`response_schema`).
-  5. Fail-closed PostgreSQL persistence into append-only `ai_compliance_audit_log`
+  5. Optional JSON Schema validation of model outputs (`response_schema`).
+  6. Fail-closed PostgreSQL persistence into append-only `ai_compliance_audit_log`
      and `ai_human_signoffs` under PostgreSQL Row-Level Security (`app.current_tenant_id`)
-     using the least-privilege `hccs_app` DB role.
+     using the least-privilege `hccs_app` DB role, with tenant-scoped audit lookup
+     and separation-of-duties enforcement (blocking self-approval).
 
 Docs: https://aiscale.pro/framework/hccs
 """
@@ -22,7 +24,6 @@ import hashlib
 import json
 import os
 import re
-from datetime import datetime, timezone
 from typing import Any, Literal
 
 import httpx
@@ -36,6 +37,11 @@ OLLAMA_BASE_URL = os.getenv("OLLAMA_BASE_URL", "http://ollama:11434").rstrip("/"
 DEFAULT_MODEL = os.getenv("HCCS_MODEL", "qwen2.5:32b")
 EXPECTED_MODEL_DIGEST = os.getenv("HCCS_EXPECTED_MODEL_DIGEST", "").strip()
 DB_DSN = os.getenv("HCCS_DB_DSN", "").strip()
+DB_HOST = os.getenv("HCCS_DB_HOST", "").strip()
+DB_PORT = os.getenv("HCCS_DB_PORT", "5432").strip()
+DB_NAME = os.getenv("HCCS_DB_NAME", "hccs_compliance").strip()
+DB_USER = os.getenv("HCCS_DB_USER", "hccs_app").strip()
+DB_PASSWORD = os.getenv("HCCS_DB_PASSWORD", "").strip()
 JWT_SECRET = os.getenv("HCCS_JWT_SECRET", "").strip()
 ALLOW_INSECURE_DEV = os.getenv("HCCS_ALLOW_INSECURE_DEV", "false").lower() == "true"
 
@@ -50,7 +56,7 @@ PII_PATTERNS: list[tuple[re.Pattern[str], str]] = [
     (re.compile(r"\b(?:\d{1,3}\.){3}\d{1,3}\b"), "[REDACTED_IP]"),
 ]
 
-app = FastAPI(title="AIScale HCCS Compliance Gateway", version="1.1.0")
+app = FastAPI(title="AIScale HCCS Compliance Gateway", version="1.2.0")
 
 
 class AuthContext(BaseModel):
@@ -71,6 +77,23 @@ class InferenceRequest(BaseModel):
 class SignoffRequest(BaseModel):
     decision: Literal["approved", "rejected"]
     rationale: str | None = Field(default=None, max_length=2000)
+
+
+def open_db_connection() -> psycopg.Connection[Any]:
+    if DB_DSN:
+        return psycopg.connect(DB_DSN)
+    if DB_HOST and DB_PASSWORD:
+        return psycopg.connect(
+            host=DB_HOST,
+            port=int(DB_PORT),
+            dbname=DB_NAME,
+            user=DB_USER,
+            password=DB_PASSWORD,
+        )
+    raise HTTPException(
+        status_code=503,
+        detail="Database credentials are not configured; refusing unlogged inference",
+    )
 
 
 def authenticate(
@@ -119,6 +142,15 @@ def sha256_hex(text: str) -> str:
     return hashlib.sha256(text.encode("utf-8")).hexdigest()
 
 
+def hash_canonical_input(system_prompt: str | None, prompt: str) -> str:
+    canonical = json.dumps(
+        {"prompt": prompt, "system_prompt": system_prompt or ""},
+        sort_keys=True,
+        separators=(",", ":"),
+    )
+    return sha256_hex(canonical)
+
+
 async def resolve_model_digest(client: httpx.AsyncClient, model_name: str) -> str:
     resp = await client.get(f"{OLLAMA_BASE_URL}/api/tags")
     resp.raise_for_status()
@@ -138,7 +170,7 @@ async def resolve_model_digest(client: httpx.AsyncClient, model_name: str) -> st
                 return digest
     raise HTTPException(
         status_code=404,
-        detail=f"Model '{model_name}' not found in local Ollama registry (pre-stage weights before starting enclave)",
+        detail=f"Model '{model_name}' not found in local Ollama registry (stage weights before starting enclave)",
     )
 
 
@@ -154,10 +186,8 @@ def persist_audit_row(
     input_sha256: str,
     output_sha256: str,
 ) -> tuple[str, str]:
-    if not DB_DSN:
-        raise HTTPException(status_code=503, detail="HCCS_DB_DSN is not configured; refusing unlogged inference")
     try:
-        with psycopg.connect(DB_DSN) as conn:
+        with open_db_connection() as conn:
             with conn.cursor() as cur:
                 cur.execute("SELECT set_config('app.current_tenant_id', %s, true)", (tenant_id,))
                 cur.execute(
@@ -204,12 +234,18 @@ async def compliant_chat(
     req: InferenceRequest,
     auth: AuthContext = Depends(authenticate),
 ) -> dict[str, Any]:
-    clean_prompt, pii_redacted = redact_pii(req.prompt)
-    input_hash = sha256_hex(req.prompt)
+    clean_prompt, prompt_redacted = redact_pii(req.prompt)
+    clean_system_prompt: str | None = None
+    system_redacted = False
+    if req.system_prompt is not None:
+        clean_system_prompt, system_redacted = redact_pii(req.system_prompt)
+
+    pii_redacted = prompt_redacted or system_redacted
+    input_hash = hash_canonical_input(req.system_prompt, req.prompt)
 
     messages: list[dict[str, str]] = []
-    if req.system_prompt:
-        messages.append({"role": "system", "content": req.system_prompt})
+    if clean_system_prompt:
+        messages.append({"role": "system", "content": clean_system_prompt})
     messages.append({"role": "user", "content": clean_prompt})
 
     ollama_body: dict[str, Any] = {
@@ -296,12 +332,27 @@ def record_human_signoff(
 ) -> dict[str, Any]:
     if auth.role not in ("reviewer", "sap_reviewer", "admin"):
         raise HTTPException(status_code=403, detail="Reviewer role required for human-in-the-loop signoff")
-    if not DB_DSN:
-        raise HTTPException(status_code=503, detail="HCCS_DB_DSN is not configured")
+
     try:
-        with psycopg.connect(DB_DSN) as conn:
+        with open_db_connection() as conn:
             with conn.cursor() as cur:
                 cur.execute("SELECT set_config('app.current_tenant_id', %s, true)", (auth.tenant_id,))
+                cur.execute(
+                    """
+                    SELECT actor_id
+                    FROM ai_compliance_audit_log
+                    WHERE id = %s::uuid AND tenant_id = %s
+                    """,
+                    (audit_id, auth.tenant_id),
+                )
+                origin = cur.fetchone()
+                if not origin:
+                    raise HTTPException(status_code=404, detail="Audit record not found for tenant")
+                if origin[0] == auth.actor_id:
+                    raise HTTPException(
+                        status_code=403,
+                        detail="Self-approval is prohibited: reviewer cannot approve own inference",
+                    )
                 cur.execute(
                     """
                     INSERT INTO ai_human_signoffs (audit_id, tenant_id, reviewer_id, decision, rationale)
@@ -321,5 +372,7 @@ def record_human_signoff(
                     "decision": req.decision,
                     "signed_at": row[1],
                 }
+    except HTTPException:
+        raise
     except Exception as exc:
         raise HTTPException(status_code=400, detail=f"Failed to record signoff: {exc}") from exc

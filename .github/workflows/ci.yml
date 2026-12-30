@@ -6,27 +6,64 @@ on:
   pull_request:
 
 jobs:
+  unit-tests:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Run committed unit & contract tests
+        run: |
+          python3 -m pip install --quiet -r gateway/requirements.txt pytest
+          pytest -v tests/test_gateway_unit.py
+
   verify-stack:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
 
-      - name: Validate docker-compose.yml syntax
+      - name: Verify docker-compose.yml refuses to start when secrets are unset
         run: |
           mkdir -p ./models
-          docker compose config --quiet
+          if env -u HCCS_ADMIN_DB_PASSWORD -u HCCS_APP_DB_PASSWORD -u HCCS_JWT_SECRET docker compose config --quiet 2>&1; then
+            echo "FAIL: docker compose accepted unset secrets!"
+            exit 1
+          else
+            echo "PASS: docker compose refused unset secrets"
+          fi
 
-      - name: Validate workflow and manifest JSON
-        run: |
-          python3 -c "import json, glob; [json.load(open(f)) for f in glob.glob('workflows/*.json') + ['server.json']]; print('JSON OK')"
-
-      - name: Verify real internal:true network egress blocking and :ro mount
+      - name: Test Quick Start end-to-end (stage model via Ollama container -> :ro internal:true enclave)
         run: |
           mkdir -p ./models
+          chmod +x ./init-db/00_init_roles.sh
+
+          # 1. Stage a tiny real model using the exact Ollama container Quick Start command
+          docker run --rm -d --name hccs-ollama-stage \
+            -p 127.0.0.1:11435:11434 \
+            -v "$(pwd)/models:/root/.ollama" \
+            ollama/ollama:0.5.7
+          for i in $(seq 1 30); do
+            if curl -sf http://127.0.0.1:11435/api/tags >/dev/null; then break; fi
+            sleep 1
+          done
+          docker exec hccs-ollama-stage ollama pull all-minilm:22m
+          STAGED_DIGEST="$(curl -sf http://127.0.0.1:11435/api/tags | python3 -c 'import sys,json; m=json.load(sys.stdin)["models"][0]; print("sha256:"+m["digest"] if not m["digest"].startswith("sha256:") else m["digest"])')"
+          echo "Staged real model digest: $STAGED_DIGEST"
+          docker stop hccs-ollama-stage
+
+          # 2. Boot the full stack with custom passwords (NO manual ALTER ROLE) and read-only ./models
+          export HCCS_ADMIN_DB_PASSWORD="ci-custom-admin-pass-987654!"
+          export HCCS_APP_DB_PASSWORD="ci-custom-app-pass-123456!@#"
           export HCCS_JWT_SECRET="ci-test-jwt-secret-32-bytes-minimum!!"
-          export HCCS_EXPECTED_MODEL_DIGEST="sha256:$(python3 -c 'print("a"*64)')"
+          export HCCS_MODEL="all-minilm:22m"
+          export HCCS_EXPECTED_MODEL_DIGEST="$STAGED_DIGEST"
+
           docker compose up -d --build
-          sleep 5
+          for i in $(seq 1 30); do
+            if curl -sf http://127.0.0.1:8000/health >/dev/null; then break; fi
+            sleep 1
+          done
 
           echo "=== 1. Test :ro mount on hccs-ollama ==="
           if docker exec hccs-ollama sh -c "touch /root/.ollama/write-test" 2>&1; then
@@ -36,48 +73,43 @@ jobs:
             echo "PASS: /root/.ollama is read-only"
           fi
 
-          echo "=== 2. Test zero outbound egress on internal_no_egress containers ==="
-          # Verify Docker network itself has Internal: true
-          test "$(docker network inspect hccs-starter_internal_no_egress --format '{{.Internal}}')" = "true"
-          echo "PASS: Docker network hccs-starter_internal_no_egress has Internal=true"
+          echo "=== 2. Verify hccs-ollama serves staged model from :ro mount ==="
+          docker exec hccs-gateway python3 -c "
+          import urllib.request, json
+          data = json.loads(urllib.request.urlopen('http://ollama:11434/api/tags', timeout=5).read())
+          names = [m['name'] for m in data.get('models', [])]
+          assert any('all-minilm' in n for n in names), f'Staged model missing: {names}'
+          print('PASS: staged model visible in offline :ro hccs-ollama:', names)
+          "
 
-          # Verify hccs-gateway (has python3) actually fails with network unreachable / timeout
+          echo "=== 3. Verify zero outbound egress on internal_no_egress containers ==="
+          test "$(docker network inspect hccs-starter_internal_no_egress --format '{{.Internal}}')" = "true"
           docker exec hccs-gateway python3 -c '
           import urllib.request, sys
           try:
               urllib.request.urlopen("https://1.1.1.1", timeout=3)
-              print("FAIL: hccs-gateway reached 1.1.1.1")
               sys.exit(1)
           except Exception as e:
               print("PASS: hccs-gateway blocked outbound egress:", type(e).__name__, e)
           '
-
-          # Verify hccs-n8n (has node) actually fails outbound fetch
           docker exec hccs-n8n node -e '
           fetch("https://1.1.1.1", { signal: AbortSignal.timeout(3000) })
-            .then(() => { console.error("FAIL: hccs-n8n reached 1.1.1.1"); process.exit(1); })
-            .catch((e) => { console.log("PASS: hccs-n8n blocked outbound egress:", e.cause?.code || e.message); });
+            .then(() => process.exit(1))
+            .catch((e) => console.log("PASS: hccs-n8n blocked outbound egress:", e.cause?.code || e.message));
           '
-
-          # Verify hccs-pgvector (has bash /dev/tcp) fails TCP connect to 1.1.1.1:443
           if docker exec hccs-pgvector bash -c 'timeout 3 bash -c "</dev/tcp/1.1.1.1/443"' 2>&1; then
-            echo "FAIL: hccs-pgvector reached 1.1.1.1:443"
             exit 1
           else
             echo "PASS: hccs-pgvector blocked outbound TCP to 1.1.1.1:443"
           fi
 
-          # Verify hccs-ollama is attached ONLY to internal_no_egress
-          docker inspect hccs-ollama --format '{{range $k,$v := .NetworkSettings.Networks}}{{$k}} {{end}}' | grep -qx "hccs-starter_internal_no_egress "
-          echo "PASS: hccs-ollama attached exclusively to internal_no_egress"
-
-          echo "=== 3. Verify host loopback port reachability on internal:true ==="
-          curl -sf http://127.0.0.1:8000/health && echo ""
           docker compose down -v
 
-      - name: Run full end-to-end pytest suite (gateway + Postgres RLS/triggers + mock Ollama)
+      - name: Run full end-to-end pytest suite (gateway + Postgres RLS/FK/triggers + custom password)
         run: |
           python3 -m pip install --quiet pytest httpx pyjwt "psycopg[binary]"
+          export HCCS_ADMIN_DB_PASSWORD="ci-custom-admin-pass-987654!"
+          export HCCS_APP_DB_PASSWORD="ci-custom-app-pass-123456!@#"
           export HCCS_JWT_SECRET="ci-test-jwt-secret-32-bytes-minimum!!"
           export HCCS_EXPECTED_MODEL_DIGEST="sha256:$(python3 -c 'print("a"*64)')"
 

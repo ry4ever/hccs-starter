@@ -1,4 +1,4 @@
-"""Minimal mock Ollama HTTP server for CI testing on the internal_no_egress Docker network."""
+"""Minimal mock Ollama HTTP server for unit and CI testing."""
 
 import json
 import os
@@ -9,6 +9,9 @@ WRONG_DIGEST = "sha256:" + "b" * 64
 
 
 class MockOllamaHandler(BaseHTTPRequestHandler):
+    def log_message(self, format, *args):  # noqa: A002
+        return
+
     def do_GET(self):
         if self.path == "/api/tags":
             body = json.dumps(
@@ -32,9 +35,15 @@ class MockOllamaHandler(BaseHTTPRequestHandler):
         if self.path == "/api/chat":
             length = int(self.headers.get("Content-Length", "0"))
             req = json.loads(self.rfile.read(length).decode())
-            user_msg = req.get("messages", [{}])[-1].get("content", "")
+            messages = req.get("messages", [])
+            system_msg = next((m.get("content", "") for m in messages if m.get("role") == "system"), "")
+            user_msg = next((m.get("content", "") for m in messages if m.get("role") == "user"), "")
             content = json.dumps(
-                {"echoed_prompt": user_msg, "requires_sap_signoff": True}
+                {
+                    "echoed_system": system_msg,
+                    "echoed_prompt": user_msg,
+                    "requires_sap_signoff": True,
+                }
             )
             body = json.dumps({"message": {"role": "assistant", "content": content}}).encode()
             self.send_response(200)
