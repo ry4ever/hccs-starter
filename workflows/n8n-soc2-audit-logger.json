@@ -23,17 +23,17 @@
           "parameters": [
             {
               "name": "Authorization",
-              "value": "={{ $json.headers?.authorization || $env.HCCS_SERVICE_BEARER_TOKEN || '' }}"
+              "value": "={{ $json.headers?.authorization ?? $json.headers?.Authorization ?? '' }}"
             }
           ]
         },
         "sendBody": true,
         "specifyBody": "json",
-        "jsonBody": "={\n  \"workflow_name\": \"soc2_internal_gateway\",\n  \"model\": \"qwen2.5:32b\",\n  \"prompt_version\": \"v1.1\",\n  \"prompt\": {{ JSON.stringify(String($json.body?.prompt || $json.prompt || '')) }}\n}",
+        "jsonBody": "={{ JSON.stringify({ workflow_name: 'soc2_internal_gateway', model: 'qwen2.5:32b', prompt_version: 'v1.2', prompt: String($json.body?.prompt ?? '') }) }}",
         "options": { "timeout": 120000 }
       },
       "id": "soc2-gateway-call",
-      "name": "Layer 2+1 — Compliance Gateway (JWT + Redaction + Real Digest + Append-Only Postgres)",
+      "name": "Layer 2+1 — Compliance Gateway (Caller JWT + Redaction + Real Digest + Append-Only Postgres)",
       "type": "n8n-nodes-base.httpRequest",
       "typeVersion": 4.2,
       "position": [560, 300]
@@ -41,7 +41,7 @@
     {
       "parameters": {
         "respondWith": "json",
-        "responseBody": "={\n  \"approval_status\": {{ JSON.stringify($json.approval_status || 'pending') }},\n  \"audit\": {{ JSON.stringify($json.audit || {}) }},\n  \"response\": {{ JSON.stringify($json.response || '') }},\n  \"signoff_endpoint\": \"/v1/approvals/\" + ($json.audit?.id || '')\n}"
+        "responseBody": "={{ JSON.stringify({ approval_status: $json.approval_status || 'pending', audit: $json.audit || {}, response: $json.response || '', signoff_endpoint: '/v1/approvals/' + ($json.audit?.id || '') }) }}"
       },
       "id": "soc2-reply",
       "name": "Return Audited Pending Response",
@@ -52,9 +52,9 @@
   ],
   "connections": {
     "Internal App LLM Request": {
-      "main": [[{ "node": "Layer 2+1 — Compliance Gateway (JWT + Redaction + Real Digest + Append-Only Postgres)", "type": "main", "index": 0 }]]
+      "main": [[{ "node": "Layer 2+1 — Compliance Gateway (Caller JWT + Redaction + Real Digest + Append-Only Postgres)", "type": "main", "index": 0 }]]
     },
-    "Layer 2+1 — Compliance Gateway (JWT + Redaction + Real Digest + Append-Only Postgres)": {
+    "Layer 2+1 — Compliance Gateway (Caller JWT + Redaction + Real Digest + Append-Only Postgres)": {
       "main": [[{ "node": "Return Audited Pending Response", "type": "main", "index": 0 }]]
     }
   },

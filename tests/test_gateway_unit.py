@@ -7,6 +7,7 @@ tests/test_hccs_stack.py and .github/workflows/ci.yml.
 """
 
 import importlib
+import json
 import re
 import subprocess
 import sys
@@ -351,3 +352,100 @@ def test_compose_has_no_default_secrets_and_init_script_valid():
     assert "FOREIGN KEY (audit_id, tenant_id)" in schema
     assert "trg_no_self_approval" in schema
     assert "change-me" not in schema
+
+
+def _eval_n8n_expr(expr: str, webhook_item: dict, env: dict) -> str:
+    """Evaluate an n8n `={{ ... }}` JS expression via Node.js."""
+    assert expr.startswith("={{") and expr.endswith("}}"), f"Unexpected n8n expr: {expr}"
+    js_body = expr[3:-2].strip()
+    script = (
+        "const $json = JSON.parse(process.argv[1]);\n"
+        "const $env = JSON.parse(process.argv[2]);\n"
+        f"const out = ({js_body});\n"
+        "process.stdout.write(typeof out === 'string' ? out : JSON.stringify(out));\n"
+    )
+    res = subprocess.run(
+        ["node", "-e", script, json.dumps(webhook_item), json.dumps(env)],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    return res.stdout
+
+
+def test_n8n_workflows_require_caller_jwt_and_read_webhook_body(gateway_module):
+    client = TestClient(gateway_module.app)
+    caller_jwt = make_jwt("alice", "tenant-alpha", "operator")
+    env_with_trap = {"HCCS_SERVICE_BEARER_TOKEN": "Bearer should-never-be-used"}
+
+    cases = [
+        (
+            "n8n-dot-sap-zero-egress.json",
+            {"transcript": "SAP intake SSN 123-45-6789"},
+            "123-45-6789",
+            "SAP intake SSN [REDACTED_SSN]",
+        ),
+        (
+            "n8n-soc2-audit-logger.json",
+            {"prompt": "SOC2 review email ops@example.org"},
+            "ops@example.org",
+            "SOC2 review email [REDACTED_EMAIL]",
+        ),
+    ]
+
+    for filename, body_payload, raw_secret, expected_redacted in cases:
+        raw_text = (REPO_DIR / "workflows" / filename).read_text()
+        assert "HCCS_SERVICE_BEARER_TOKEN" not in raw_text
+
+        wf = json.loads(raw_text)
+        http_node = next(n for n in wf["nodes"] if n["type"] == "n8n-nodes-base.httpRequest")
+        respond_node = next(n for n in wf["nodes"] if n["type"] == "n8n-nodes-base.respondToWebhook")
+        auth_expr = http_node["parameters"]["headerParameters"]["parameters"][0]["value"]
+        body_expr = http_node["parameters"]["jsonBody"]
+        resp_expr = respond_node["parameters"]["responseBody"]
+
+        # 1. Missing caller Authorization header MUST NOT fall back to env service token -> 401
+        unauth_item = {"headers": {}, "body": body_payload}
+        unauth_header = _eval_n8n_expr(auth_expr, unauth_item, env_with_trap)
+        assert unauth_header == ""
+        unauth_body = json.loads(_eval_n8n_expr(body_expr, unauth_item, env_with_trap))
+        unauth_body["model"] = "qwen2.5:32b"
+        r_unauth = client.post(
+            "/v1/compliant-chat",
+            headers={"Authorization": unauth_header} if unauth_header else {},
+            json=unauth_body,
+        )
+        assert r_unauth.status_code == 401
+
+        # 2. Top-level non-body fields MUST NOT substitute for webhook body
+        wrong_place_item = {"headers": {"authorization": f"Bearer {caller_jwt}"}, **body_payload}
+        wrong_body = json.loads(_eval_n8n_expr(body_expr, wrong_place_item, env_with_trap))
+        assert wrong_body["prompt"] == ""
+
+        # 3. Valid webhook body + caller JWT forwards prompt from $json.body and produces valid JSON response
+        valid_item = {"headers": {"authorization": f"Bearer {caller_jwt}"}, "body": body_payload}
+        auth_header = _eval_n8n_expr(auth_expr, valid_item, env_with_trap)
+        assert auth_header == f"Bearer {caller_jwt}"
+        gw_req = json.loads(_eval_n8n_expr(body_expr, valid_item, env_with_trap))
+        assert gw_req["prompt"] == next(iter(body_payload.values()))
+        # Point model & schema to mock Ollama for gateway round-trip verification
+        gw_req["model"] = "qwen2.5:32b"
+        gw_req.pop("response_schema", None)
+
+        conn, _ = fake_pg_connect([("33333333-3333-3333-3333-333333333333", "2026-12-30T22:00:00+00:00")])
+        with patch.object(gateway_module.psycopg, "connect", return_value=conn):
+            r_ok = client.post(
+                "/v1/compliant-chat",
+                headers={"Authorization": auth_header},
+                json=gw_req,
+            )
+        assert r_ok.status_code == 200, r_ok.text
+        gw_resp = r_ok.json()
+        assert raw_secret not in gw_resp["response"]
+        assert expected_redacted in gw_resp["response"]
+
+        # Verify respondToWebhook expression produces valid JSON with signoff_endpoint
+        webhook_reply = json.loads(_eval_n8n_expr(resp_expr, gw_resp, env_with_trap))
+        assert webhook_reply["approval_status"] == "pending"
+        assert webhook_reply["signoff_endpoint"] == "/v1/approvals/33333333-3333-3333-3333-333333333333"
+

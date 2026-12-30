@@ -64,6 +64,12 @@ jobs:
             if curl -sf http://127.0.0.1:8000/health >/dev/null; then break; fi
             sleep 1
           done
+          echo "=== 0. Explicit check: http://127.0.0.1:8000/health must be reachable from host ==="
+          curl -sf http://127.0.0.1:8000/health && echo "" || {
+            echo "FAIL: http://127.0.0.1:8000/health unreachable from host"
+            docker compose logs
+            exit 1
+          }
 
           echo "=== 1. Test :ro mount on hccs-ollama ==="
           if docker exec hccs-ollama sh -c "touch /root/.ollama/write-test" 2>&1; then
@@ -132,5 +138,10 @@ jobs:
             if curl -sf http://127.0.0.1:8000/health >/dev/null; then break; fi
             sleep 1
           done
+          curl -sf http://127.0.0.1:8000/health && echo "" || {
+            echo "FAIL: http://127.0.0.1:8000/health unreachable from host before pytest"
+            docker compose -f docker-compose.yml -f docker-compose.ci.yml logs
+            exit 1
+          }
           pytest -v tests/test_hccs_stack.py
           docker compose -f docker-compose.yml -f docker-compose.ci.yml down -v
