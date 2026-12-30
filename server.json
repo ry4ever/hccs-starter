@@ -1,8 +1,8 @@
 {
-  "$schema": "https://static.modelcontextprotocol.io/schemas/2025-10-17/server.schema.json",
+  "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
   "name": "pro.aiscale/compliance-mcp",
   "title": "AIScale Regulated AI & HCCS Compliance MCP",
-  "description": "Zero-egress local LLM architecture estimator, DOT/SOC2/HIPAA/GDPR compliance risk grader, 2026 local LLM benchmarks, and AI audit scheduling for regulated enterprises.",
+  "description": "Zero-egress local LLM estimator, DOT/SOC2/HIPAA risk grader, and 2026 compliance benchmarks.",
   "version": "1.0.0",
   "websiteUrl": "https://aiscale.pro",
   "repository": {
