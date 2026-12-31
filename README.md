@@ -4,7 +4,7 @@ Zero-egress local LLM reference stack mapped to **DOT 49 CFR Part 40**, **SOC 2 
 
 Maintained by **[AIScale.pro](https://aiscale.pro)** — [HCCS v1.0 Full Specification & Threat Model](https://aiscale.pro/framework/hccs) · [Machine-Readable HCCS Spec JSON](https://aiscale.pro/api/v1/hccs-spec) · [2026 Hardware Sizing & Evaluation Matrix](https://aiscale.pro/benchmarks) · [GPU Sizing & Risk Calculators](https://aiscale.pro/tools).
 
-> **Testing status:** Gateway unit/contract tests (`tests/test_gateway_unit.py`) run without Docker. Full Docker `internal: true` egress, `:ro` model mount, Ollama staging, and live PostgreSQL 16 trigger/RLS/FK tests live in `tests/test_hccs_stack.py` and `.github/workflows/ci.yml` (check the Actions tab for live CI status before treating container/DB behaviors as verified on your host).
+> **Testing status:** GitHub Actions CI run [`52897375681`](https://github.com/ry4ever/hccs-starter/actions/runs/52897375681) (`fc38e8d`) passed: `13/13` unit/contract tests (`tests/test_gateway_unit.py`), `7/7` end-to-end tests (`tests/test_hccs_stack.py`, using `tests/mock_ollama.py` for Ollama against live PostgreSQL 16 and `ingress_proxy`), missing-secret refusal, Quick Start model staging (`all-minilm:22m`) served offline from the `:ro` mount, loopback proxy health checks (`127.0.0.1:8000/health`, `127.0.0.1:5678/healthz`), and blocked outbound egress from `hccs-gateway`, `hccs-n8n`, and `hccs-pgvector`. **Untested in CI:** live `n8n` workflow execution and real-model inference quality.
 
 ## Architecture (Internal Network + Minimal Loopback Proxy)
 
