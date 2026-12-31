@@ -33,7 +33,7 @@ jobs:
             echo "PASS: docker compose refused unset secrets"
           fi
 
-      - name: Test Quick Start end-to-end (stage model via Ollama container -> :ro internal:true enclave)
+      - name: Test Quick Start end-to-end (stage model via Ollama container -> :ro internal:true + loopback proxy)
         run: |
           mkdir -p ./models
           chmod +x ./init-db/00_init_roles.sh
@@ -52,7 +52,7 @@ jobs:
           echo "Staged real model digest: $STAGED_DIGEST"
           docker stop hccs-ollama-stage
 
-          # 2. Boot the full stack with custom passwords (NO manual ALTER ROLE) and read-only ./models
+          # 2. Boot the full stack (4 internal-only services + minimal loopback ingress_proxy)
           export HCCS_ADMIN_DB_PASSWORD="ci-custom-admin-pass-987654!"
           export HCCS_APP_DB_PASSWORD="ci-custom-app-pass-123456!@#"
           export HCCS_JWT_SECRET="ci-test-jwt-secret-32-bytes-minimum!!"
@@ -60,16 +60,38 @@ jobs:
           export HCCS_EXPECTED_MODEL_DIGEST="$STAGED_DIGEST"
 
           docker compose up -d --build
-          for i in $(seq 1 30); do
-            if curl -sf http://127.0.0.1:8000/health >/dev/null; then break; fi
+          for i in $(seq 1 45); do
+            if curl -sf http://127.0.0.1:8000/health >/dev/null && curl -sf http://127.0.0.1:5678/healthz >/dev/null; then break; fi
             sleep 1
           done
-          echo "=== 0. Explicit check: http://127.0.0.1:8000/health must be reachable from host ==="
+
+          echo "=== 0. Explicit check: http://127.0.0.1:8000/health and 127.0.0.1:5678/healthz reachable via ingress_proxy ==="
           curl -sf http://127.0.0.1:8000/health && echo "" || {
             echo "FAIL: http://127.0.0.1:8000/health unreachable from host"
             docker compose logs
             exit 1
           }
+          curl -sf http://127.0.0.1:5678/healthz && echo "" || {
+            echo "FAIL: http://127.0.0.1:5678/healthz unreachable from host"
+            docker compose logs
+            exit 1
+          }
+
+          echo "=== 0b. Verify network attachments (4 services internal-only; ingress_proxy on edge_ingress + internal_no_egress) ==="
+          for c in hccs-ollama hccs-pgvector hccs-gateway hccs-n8n; do
+            nets="$(docker inspect "$c" --format '{{range $k,$v := .NetworkSettings.Networks}}{{$k}} {{end}}' | xargs)"
+            test "$nets" = "hccs-starter_internal_no_egress" || {
+              echo "FAIL: $c attached to unexpected networks: $nets"
+              exit 1
+            }
+            echo "PASS: $c attached ONLY to $nets"
+          done
+          proxy_nets="$(docker inspect hccs-ingress-proxy --format '{{range $k,$v := .NetworkSettings.Networks}}{{$k}} {{end}}' | tr ' ' '\n' | sort | xargs)"
+          test "$proxy_nets" = "hccs-starter_edge_ingress hccs-starter_internal_no_egress" || {
+            echo "FAIL: hccs-ingress-proxy networks mismatch: $proxy_nets"
+            exit 1
+          }
+          echo "PASS: hccs-ingress-proxy attached to: $proxy_nets"
 
           echo "=== 1. Test :ro mount on hccs-ollama ==="
           if docker exec hccs-ollama sh -c "touch /root/.ollama/write-test" 2>&1; then
@@ -111,7 +133,7 @@ jobs:
 
           docker compose down -v
 
-      - name: Run full end-to-end pytest suite (gateway + Postgres RLS/FK/triggers + custom password)
+      - name: Run full end-to-end pytest suite (ingress_proxy -> gateway + Postgres RLS/FK/triggers + custom password)
         run: |
           python3 -m pip install --quiet pytest httpx pyjwt "psycopg[binary]"
           export HCCS_ADMIN_DB_PASSWORD="ci-custom-admin-pass-987654!"
@@ -129,12 +151,17 @@ jobs:
               environment:
                 - HCCS_EXPECTED_MODEL_DIGEST=${HCCS_EXPECTED_MODEL_DIGEST}
             postgres_rag:
+              # CI test override ONLY: attach edge_ingress + loopback 5432 so host pytest
+              # can assert Postgres RLS, composite FK, and immutability triggers directly.
               ports:
                 - "127.0.0.1:5432:5432"
+              networks:
+                - internal_no_egress
+                - edge_ingress
           EOF
 
-          docker compose -f docker-compose.yml -f docker-compose.ci.yml up -d --build ollama postgres_rag compliance_gateway
-          for i in $(seq 1 30); do
+          docker compose -f docker-compose.yml -f docker-compose.ci.yml up -d --build
+          for i in $(seq 1 45); do
             if curl -sf http://127.0.0.1:8000/health >/dev/null; then break; fi
             sleep 1
           done

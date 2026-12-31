@@ -1,6 +1,16 @@
-# AIScale.pro — HCCS v1.0 Zero-Egress Local LLM Starter Stack
+# AIScale.pro — HCCS v1.0 Local LLM Starter Stack
 # Reference implementation of the Hybrid-Cloud Compliance Stack (HCCS)
 # Docs: https://aiscale.pro/framework/hccs
+#
+# Network topology:
+#   - ollama, postgres_rag, compliance_gateway, and n8n attach ONLY to
+#     `internal_no_egress` (`internal: true`, no outbound internet route).
+#   - `ingress_proxy` (`nginx:1.27.4-alpine`) attaches to BOTH `edge_ingress`
+#     and `internal_no_egress` so Docker can publish loopback ports
+#     127.0.0.1:8000 (compliance_gateway) and 127.0.0.1:5678 (n8n) on Linux.
+#   - SECURITY BOUNDARY: `ingress_proxy` is NOT egress-isolated and HTTP
+#     request/response data passes through it (configured with `access_log off`
+#     and no request-body logging; forwards only to compliance_gateway & n8n).
 #
 # Required environment variables (stack refuses to start if unset):
 #   - HCCS_ADMIN_DB_PASSWORD
@@ -56,8 +66,6 @@ services:
       dockerfile: Dockerfile
     container_name: hccs-gateway
     restart: unless-stopped
-    ports:
-      - "127.0.0.1:8000:8000"
     environment:
       - OLLAMA_BASE_URL=http://ollama:11434
       - HCCS_MODEL=${HCCS_MODEL:-qwen2.5:32b}
@@ -81,8 +89,6 @@ services:
     image: n8nio/n8n:1.75.2
     container_name: hccs-n8n
     restart: unless-stopped
-    ports:
-      - "127.0.0.1:5678:5678"
     environment:
       - N8N_DIAGNOSTICS_ENABLED=false
       - N8N_TELEMETRY_ENABLED=false
@@ -96,6 +102,25 @@ services:
       - compliance_gateway
       - postgres_rag
 
+  # Minimal pinned loopback reverse proxy.
+  # NOT egress-isolated (attached to `edge_ingress` so host 127.0.0.1 ports work).
+  # Request/response data passes through this proxy; `access_log off` disables body/access logging.
+  ingress_proxy:
+    image: nginx:1.27.4-alpine
+    container_name: hccs-ingress-proxy
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:8000:8000"
+      - "127.0.0.1:5678:5678"
+    volumes:
+      - ./proxy/nginx.conf:/etc/nginx/nginx.conf:ro
+    networks:
+      - edge_ingress
+      - internal_no_egress
+    depends_on:
+      - compliance_gateway
+      - n8n
+
 volumes:
   pgvector_data:
   n8n_data:
@@ -104,3 +129,5 @@ networks:
   internal_no_egress:
     driver: bridge
     internal: true
+  edge_ingress:
+    driver: bridge

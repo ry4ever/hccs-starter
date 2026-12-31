@@ -6,12 +6,17 @@ Maintained by **[AIScale.pro](https://aiscale.pro)** — [HCCS v1.0 Full Specifi
 
 > **Testing status:** Gateway unit/contract tests (`tests/test_gateway_unit.py`) run without Docker. Full Docker `internal: true` egress, `:ro` model mount, Ollama staging, and live PostgreSQL 16 trigger/RLS/FK tests live in `tests/test_hccs_stack.py` and `.github/workflows/ci.yml` (check the Actions tab for live CI status before treating container/DB behaviors as verified on your host).
 
-## Architecture (All Sensitive Containers on `internal: true`)
+## Architecture (Internal Network + Minimal Loopback Proxy)
 
 ```text
 Host Loopback (127.0.0.1:8000 / 127.0.0.1:5678)
         │
-        ▼  (ALL containers below sit exclusively on `internal_no_egress`: `internal: true`)
+        ▼
+[ Minimal Loopback Proxy: ingress_proxy ]  ──► Pinned `nginx:1.27.4-alpine` (`edge_ingress` + `internal_no_egress`)
+        │                                      Forwards ONLY to `compliance_gateway:8000` & `n8n:5678` (`access_log off`)
+        │                                      NOTE: NOT egress-isolated; request/response data passes through it
+        │
+        ▼  (The 4 services below sit ONLY on `internal_no_egress`: `internal: true`)
 [ Layer 2: FastAPI Compliance Gateway ] ──► HS256 JWT Auth + Starter Regex PII Redaction
         │                                   (prompt + system_prompt) + Canonical Input Hash
         │                                   + Real Ollama SHA-256 Digest Verification
@@ -32,7 +37,8 @@ Host Loopback (127.0.0.1:8000 / 127.0.0.1:5678)
 
 | Path | Description |
 | --- | --- |
-| [`docker-compose.yml`](./docker-compose.yml) | Runs `ollama` (`./models:/root/.ollama:ro`), `postgres_rag`, `compliance_gateway`, and `n8n` exclusively on `internal_no_egress` (`internal: true`); refuses to start if `HCCS_ADMIN_DB_PASSWORD`, `HCCS_APP_DB_PASSWORD`, or `HCCS_JWT_SECRET` is unset |
+| [`docker-compose.yml`](./docker-compose.yml) | Runs `ollama` (`./models:/root/.ollama:ro`), `postgres_rag`, `compliance_gateway`, and `n8n` ONLY on `internal_no_egress` (`internal: true`); adds pinned `ingress_proxy` (`nginx:1.27.4-alpine`) on `edge_ingress` + `internal_no_egress` to publish `127.0.0.1:8000` and `127.0.0.1:5678`; refuses to start if `HCCS_ADMIN_DB_PASSWORD`, `HCCS_APP_DB_PASSWORD`, or `HCCS_JWT_SECRET` is unset |
+| [`proxy/nginx.conf`](./proxy/nginx.conf) | Minimal read-only reverse-proxy config (`access_log off`, no request-body logging) forwarding loopback ports `8000` and `5678` solely to `compliance_gateway:8000` and `n8n:5678` |
 | [`init-db/00_init_roles.sh`](./init-db/00_init_roles.sh) | PostgreSQL entrypoint init script creating/updating least-privilege `hccs_app` directly from `HCCS_APP_DB_PASSWORD` (no manual `ALTER ROLE` needed) |
 | [`audit_schema.sql`](./audit_schema.sql) | Creates `ai_compliance_audit_log` (`UNIQUE (id, tenant_id)`), `ai_human_signoffs` (composite `FOREIGN KEY (audit_id, tenant_id)` + `trg_no_self_approval`), and `rag_documents`; enforces `BEFORE UPDATE OR DELETE` + `BEFORE TRUNCATE` triggers and `FORCE ROW LEVEL SECURITY` |
 | [`gateway/compliance_gateway.py`](./gateway/compliance_gateway.py) | FastAPI proxy enforcing HS256 Bearer JWT auth, starter regex redaction on both `system_prompt` and `prompt`, canonical SHA-256 hashing of both inputs, Ollama `/api/tags` digest pinning, JSON Schema validation, fail-closed Postgres writes, tenant-scoped signoff lookup, and separation-of-duties (`reviewer_id != actor_id`) |
@@ -44,6 +50,7 @@ Host Loopback (127.0.0.1:8000 / 127.0.0.1:5678)
 
 ## Honest Scope & Compliance Boundaries
 
+- **Ingress Proxy Boundary:** On Linux Docker, containers attached only to an `internal: true` network cannot publish host ports. Therefore `ingress_proxy` (`nginx:1.27.4-alpine`) attaches to both `edge_ingress` and `internal_no_egress` to expose `127.0.0.1:8000` and `127.0.0.1:5678`. **`ingress_proxy` is NOT egress-isolated and HTTP request/response data passes through it** (it is configured with `access_log off` and no request-body logging, and forwards only to `compliance_gateway:8000` and `n8n:5678`). In production, enforce host firewall / VPC egress rules on the proxy host or replace it with your hardened ingress controller.
 - **PII Redaction Coverage:** The built-in regex filter in `gateway/compliance_gateway.py` catches **common formats** of 7 structured patterns (SSN, unspaced Visa/Mastercard PAN, `sk-` API keys, email, US phone, `MM/DD/YYYY` DOB, IPv4) across both `system_prompt` and `prompt`. A **spaced card number**, a **`YYYY-MM-DD` birth date**, **free-text person names**, and **street addresses** pass through—pair with Microsoft Presidio NER and stricter normalization for HIPAA Safe Harbor de-identification (45 CFR §164.514(b)).
 - **Digest Pinning Default:** The gateway always logs the loaded Ollama model digest from `/api/tags`, but strict `409` mismatch enforcement is **optional and off by default** (only active when `HCCS_EXPECTED_MODEL_DIGEST` is set).
 - **Hash-Only Logs vs. Record Retention:** `ai_compliance_audit_log` stores cryptographic hashes and metadata for tamper-evident traceability (SOC 2 CC7.2 / HIPAA 45 CFR §164.312(b)). **Hash-only logs do not satisfy DOT 49 CFR §40.333 record-retention mandates**, which require retaining the actual signed SAP and testing records for 5 years in secure, access-controlled archival storage.

@@ -353,6 +353,21 @@ def test_compose_has_no_default_secrets_and_init_script_valid():
     assert "trg_no_self_approval" in schema
     assert "change-me" not in schema
 
+    # Minimal loopback proxy contract: pinned image, no request-body/access logging,
+    # forwards only to compliance_gateway and n8n, and only ingress_proxy attaches edge_ingress.
+    assert "image: nginx:1.27.4-alpine" in compose
+    assert "edge_ingress:" in compose
+    assert compose.count("127.0.0.1:8000:8000") == 1
+    assert compose.count("127.0.0.1:5678:5678") == 1
+    assert compose.count("- edge_ingress") == 1
+
+    nginx_conf = (REPO_DIR / "proxy" / "nginx.conf").read_text()
+    assert "access_log off;" in nginx_conf
+    assert "proxy_pass http://compliance_gateway:8000;" in nginx_conf
+    assert "proxy_pass http://n8n:5678;" in nginx_conf
+    assert "ollama" not in nginx_conf
+    assert "postgres_rag" not in nginx_conf
+
 
 def _eval_n8n_expr(expr: str, webhook_item: dict, env: dict) -> str:
     """Evaluate an n8n `={{ ... }}` JS expression via Node.js."""
